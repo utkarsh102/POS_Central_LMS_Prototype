@@ -1,0 +1,13 @@
+node_modules/
+.next/
+.env*
+!.env.example
+.local-data/
+*.tsbuildinfo
+test-results/
+
+# Deployment state and private provisioning roster
+.vercel/
+supabase/.temp/
+config/module-trainers.json
+*.log

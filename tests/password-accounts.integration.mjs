@@ -1,0 +1,90 @@
+// Live Supabase API validation with uniquely named synthetic accounts; no mail is sent.
+import assert from 'node:assert/strict';
+import { createClient } from '@supabase/supabase-js';
+import { randomUUID,randomBytes,createHash } from 'node:crypto';
+import { mkdir,writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { quiz } from '../lib/curriculum.mjs';
+const base='http://localhost:3001',prefix='lms-qa-'+randomUUID(),password=randomBytes(24).toString('base64url'),ids=[];
+const testDirectory='.local-data/'+prefix;
+const db=createClient(process.env.NEXT_PUBLIC_SUPABASE_URL,process.env.SUPABASE_SECRET_KEY,{auth:{persistSession:false,autoRefreshToken:false}});
+const child=spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port','3001'],{env:{...process.env,APP_URL:base,LMS_MODE:'supabase',LMS_DATA_DIR:testDirectory},windowsHide:true,stdio:'ignore'});
+function client(){const jar=new Map();return {async request(route,body,status=200){const r=await fetch(base+route,{method:body?'POST':'GET',headers:{...(body?{'Content-Type':'application/json',Origin:base}:{}),Cookie:[...jar].map(([k,v])=>k+'='+v).join('; ')},...(body?{body:JSON.stringify(body)}:{})});for(const c of r.headers.getSetCookie()){const pair=c.split(';')[0],i=pair.indexOf('=');if(pair.slice(i+1))jar.set(pair.slice(0,i),pair.slice(i+1));else jar.delete(pair.slice(0,i));}const data=await r.json();assert.ok((Array.isArray(status)?status:[status]).includes(r.status),route+': expected '+status+' got '+r.status+' '+(data.error||''));return data;}};}
+const admin=client(),learner=client(),reviewer=client(),final=client(),stranger=client(),oldSession=client();
+async function register(c,label){const email=prefix+'-'+label+'@example.com';await c.request('/api/auth',{type:'register',email,password,confirmPassword:password,name:'QA '+label,department:'Support',role:'admin',active:true},201);const {data:p,error}=await db.from('profiles').select('*').eq('email_login',email).single();assert.ifError(error);ids.push(p.id);assert.equal(p.role,'learner');assert.equal(p.active,false);return p;}
+const login=(c,email,status=200,pw=password)=>c.request('/api/auth',{type:'login',email,password:pw},status);
+try{
+  let ready=false;for(let i=0;i<120;i++){if(child.exitCode!==null)throw new Error('Test server exited');try{if((await fetch(base)).ok){ready=true;break;}}catch{}await new Promise(r=>setTimeout(r,250));}assert.ok(ready);
+  const {data:seed,error}=await db.auth.admin.createUser({email:prefix+'-admin@example.com',password,email_confirm:true,user_metadata:{full_name:'QA Admin'}});assert.ifError(error);ids.push(seed.user.id);
+  const {error:updateError}=await db.from('profiles').update({role:'admin',active:false}).eq('id',seed.user.id);assert.ifError(updateError);
+  const setupToken=randomBytes(32).toString('base64url');await mkdir(testDirectory,{recursive:true});await writeFile(testDirectory+'/validation.json',JSON.stringify({sessions:{},enrollments:{},adminBootstrap:{userId:seed.user.id,email:prefix+'-admin@example.com',tokenHash:createHash('sha256').update(setupToken).digest('hex'),expiresAt:Date.now()+3600000,used:false}}));
+  await admin.request('/api/setup',{type:'inspect',token:'invalid'},403);
+  await admin.request('/api/setup',{type:'inspect',token:setupToken});
+  await admin.request('/api/setup',{type:'complete',token:setupToken,password,confirmPassword:password});
+  await admin.request('/api/setup',{type:'complete',token:setupToken,password,confirmPassword:password},410);
+  await admin.request('/api/validation',{type:'logout'});await login(admin,prefix+'-admin@example.com');await stranger.request('/api/admin',undefined,403);
+  const employee=await register(learner,'employee');await learner.request('/api/auth',{type:'register',email:' '+employee.email_login.toUpperCase()+' ',password,confirmPassword:password,name:'Duplicate QA',department:'Sales'},409);await login(learner,employee.email_login,403);await learner.request('/api/admin',{type:'account-activate',id:employee.id,role:'admin'},403);
+  await admin.request('/api/admin',{type:'account-activate',id:employee.id,role:'admin'},400);
+  await admin.request('/api/admin',{type:'account-activate',id:employee.id,role:'learner'});
+  await login(learner,employee.email_login,401,'wrong password');await login(learner,employee.email_login);
+  let snapshot=await learner.request('/api/validation');assert.equal(snapshot.actor.role,'learner');assert.equal(snapshot.enrollments.length,1);assert.equal(snapshot.enrollments[0].department,'Support');
+  await learner.request('/api/validation',{type:'enroll',department:'Sales'},403);
+  await learner.request('/api/invitations',{type:'inspect',token:'x'.repeat(43)},410);
+  await admin.request('/api/admin',{type:'invite-create',email:'unused@example.com'},400);
+  await learner.request('/api/validation',{type:'notes',enrollmentId:snapshot.enrollments[0].id,revision:0,notes:'Password login persistence test'});
+  await learner.request('/api/validation',{type:'logout'});await login(learner,employee.email_login);
+  snapshot=await learner.request('/api/validation');assert.equal(snapshot.enrollments[0].notes,'Password login persistence test');
+  const duplicateEmail=prefix+'-race@example.com';const duplicateBody=JSON.stringify({type:'register',email:duplicateEmail,password,confirmPassword:password,name:'QA race',department:'Sales'});
+  const raceStatuses=await Promise.all([1,2].map(()=>fetch(base+'/api/auth',{method:'POST',headers:{'Content-Type':'application/json',Origin:base},body:duplicateBody}).then(r=>r.status)));
+  const {data:raceProfile}=await db.from('profiles').select('id').eq('email_login',duplicateEmail).single();if(raceProfile)ids.push(raceProfile.id);assert.deepEqual(raceStatuses.sort(),[201,409]);
+  const second=await register(stranger,'other');await admin.request('/api/admin',{type:'account-activate',id:second.id,role:'learner'});await login(stranger,second.email_login);
+  const other=await stranger.request('/api/validation');assert.equal(other.enrollments.length,1);assert.notEqual(other.enrollments[0].id,snapshot.enrollments[0].id);
+  await stranger.request('/api/validation',{type:'notes',enrollmentId:snapshot.enrollments[0].id,revision:snapshot.enrollments[0].revision,notes:'Not allowed'},403);
+  const trainer=await register(reviewer,'trainer'),signer=await register(final,'final');
+  await admin.request('/api/admin',{type:'account-activate',id:trainer.id,role:'module_trainer',reviewerKey:'tripti-mandal'});
+  await admin.request('/api/admin',{type:'account-activate',id:signer.id,role:'final_reviewer',learnerIds:[trainer.id]},409);
+  await admin.request('/api/admin',{type:'account-activate',id:signer.id,role:'final_reviewer',learnerIds:[employee.id]});
+  await login(reviewer,trainer.email_login);await login(final,signer.email_login);
+  async function act(c,body,status=200){snapshot=await learner.request('/api/validation');const e=snapshot.enrollments[0];return c.request('/api/validation',{enrollmentId:e.id,revision:e.revision,...body},status);}
+  for(const recordingId of ['label-training','boardroom-training'])await act(learner,{type:'watch',recordingId});await act(learner,{type:'read'});
+  const answers=quiz.map(q=>q.correct);answers[0]=(answers[0]+1)%4;answers[1]=(answers[1]+1)%4;
+  const failedAnswers=[...answers];failedAnswers[2]=(failedAnswers[2]+1)%4;await act(learner,{type:'quiz',answers:failedAnswers});await act(learner,{type:'quiz',answers});snapshot=await learner.request('/api/validation');assert.equal(snapshot.enrollments[0].attempts.at(-1).score,75);
+  let notices=(await reviewer.request('/api/notifications')).notifications;assert.equal(notices.length,2);assert.equal(notices.filter(n=>!n.passed).length,1);assert.equal(notices.filter(n=>n.passed).length,1);assert.equal(notices[0].moduleName,'Label & Mobile Printers');
+  await learner.request('/api/notifications',undefined,403);await final.request('/api/notifications',undefined,403);
+  await reviewer.request('/api/notifications',{type:'mark-read',id:notices[0].id});await reviewer.request('/api/notifications',{type:'mark-read',id:notices[0].id});
+  assert.equal((await reviewer.request('/api/notifications')).notifications.filter(n=>n.read).length,1);
+  await admin.request('/api/admin',{type:'account-activate',id:trainer.id,role:'module_trainer',reviewerKey:'akash-khare'});
+  assert.equal((await reviewer.request('/api/notifications')).notifications.length,0);await reviewer.request('/api/notifications',{type:'mark-read',id:notices[1].id},403);
+  await admin.request('/api/admin',{type:'account-activate',id:trainer.id,role:'module_trainer',reviewerKey:'tripti-mandal'});
+  await act(learner,{type:'request-review'});await act(learner,{type:'module-review',decision:'approve',comment:'Unauthorized'},403);
+  await act(reviewer,{type:'module-review',decision:'approve',comment:'Test module verified'});await act(final,{type:'final-review',decision:'approve',comment:'Test final signoff'});
+  snapshot=await learner.request('/api/validation');assert.equal(snapshot.enrollments[0].status,'Validation approved');
+  await admin.request('/api/admin',{type:'account-deactivate',id:employee.id});await learner.request('/api/validation',undefined,403);await learner.request('/api/validation',{type:'logout'});await login(learner,employee.email_login,403);
+  await admin.request('/api/admin',{type:'account-activate',id:employee.id,role:'learner'});await login(learner,employee.email_login);snapshot=await learner.request('/api/validation');assert.equal(snapshot.enrollments[0].status,'Validation approved');
+  await login(oldSession,employee.email_login);
+  const resetUnknown=await stranger.request('/api/auth',{type:'forgot-password',email:prefix+'-unknown@example.com'});
+  const resetKnown=await learner.request('/api/auth',{type:'forgot-password',email:employee.email_login});assert.equal(resetKnown.message,resetUnknown.message);
+  let dashboard=await admin.request('/api/admin');assert.ok(dashboard.accounts.find(a=>a.id===employee.id).password_reset_requested_at);
+  const tempPassword=randomBytes(24).toString('base64url'),newPassword=randomBytes(24).toString('base64url');
+  await learner.request('/api/admin',{type:'account-reset-password',id:employee.id,password:tempPassword,confirmPassword:tempPassword},403);
+  await admin.request('/api/admin',{type:'account-reset-password',id:employee.id,password:tempPassword,confirmPassword:tempPassword});
+  assert.equal((await oldSession.request('/api/validation',undefined,[200,401])).actor??null,null);await oldSession.request('/api/validation',{type:'notes',notes:'Not allowed'},401);
+  await login(learner,employee.email_login,401,password);
+  const tempLogin=await login(learner,employee.email_login,200,tempPassword);assert.equal(tempLogin.passwordChangeRequired,true);
+  await learner.request('/api/validation',undefined,428);
+  await learner.request('/api/auth',{type:'change-password',currentPassword:tempPassword,password:tempPassword,confirmPassword:tempPassword},400);
+  await learner.request('/api/auth',{type:'change-password',currentPassword:'not-correct',password:newPassword,confirmPassword:newPassword},401);
+  await learner.request('/api/auth',{type:'change-password',currentPassword:tempPassword,password:newPassword,confirmPassword:newPassword});
+  await login(learner,employee.email_login,401,tempPassword);await login(learner,employee.email_login,200,newPassword);
+  snapshot=await learner.request('/api/validation');assert.equal(snapshot.enrollments[0].status,'Validation approved');
+  assert.equal((await oldSession.request('/api/validation',undefined,[200,401])).actor??null,null);await oldSession.request('/api/validation',{type:'notes',notes:'Not allowed'},401);
+  dashboard=await admin.request('/api/admin');assert.equal(dashboard.accounts.find(a=>a.id===employee.id).password_reset_requested_at,null);
+  console.log('PASS: notifications for failed and passed attempts, assigned-trainer isolation, persistent idempotent read state.');
+  console.log('PASS: normalized duplicate rejection, private recovery request, admin-only temporary password, required change, old session invalidation before and after reset, preserved progress.');
+  console.log('PASS: registration, pending approval, role tampering, activation, password login, logout/relogin, persistence, account isolation, reviewer assignments, 75% quiz, both reviews, deactivation/reactivation, disabled invitations.');
+}finally{
+  child.kill();
+  for(const id of ids.reverse()){const {data,error}=await db.auth.admin.getUserById(id);if(error||!data.user.email.startsWith(prefix))throw new Error('Cleanup account ownership check failed');const {error:removeError}=await db.auth.admin.deleteUser(id);assert.ifError(removeError);}
+  await writeFile(testDirectory+'/validation.json',JSON.stringify({sessions:{},enrollments:{}}));
+  console.log('Synthetic Auth accounts and their learning records removed.');
+}
